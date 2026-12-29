@@ -1,3 +1,4 @@
+import asyncio
 import discord
 from discord.ext import commands
 from discord.ui import View, Button, Select
@@ -732,7 +733,49 @@ async def run_swap(interaction: discord.Interaction, clos_id, user1, user2):
 # ---------------- Бот ----------------
 
 class ClosBot(commands.Bot):
+    async def _handle_http_health(self, reader, writer):
+        """Минимальный HTTP endpoint для проверки Render Web Service."""
+        try:
+            request_line = await asyncio.wait_for(reader.readline(), timeout=10)
+            if not request_line:
+                return
+
+            # Читаем и пропускаем HTTP-заголовки до пустой строки.
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=10)
+                if line in (b"\r\n", b"\n", b""):
+                    break
+
+            path_parts = request_line.decode("latin-1", errors="replace").split()
+            path = path_parts[1] if len(path_parts) >= 2 else "/"
+            body = ("OK\n" if path == "/health" else "Discord bot is running\n").encode()
+            response = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain; charset=utf-8\r\n"
+                + f"Content-Length: {len(body)}\r\n".encode()
+                + b"Connection: close\r\n\r\n"
+                + body
+            )
+            writer.write(response)
+            await writer.drain()
+        except (asyncio.TimeoutError, ConnectionError, OSError):
+            pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionError, OSError):
+                pass
+
     async def setup_hook(self):
+        # Render Web Service требует, чтобы приложение слушало PORT.
+        # Этот лёгкий HTTP endpoint не мешает Discord Gateway.
+        port = int(os.getenv("PORT", "10000"))
+        self._health_server = await asyncio.start_server(
+            self._handle_http_health, host="0.0.0.0", port=port
+        )
+        print(f"🌐 HTTP health server слушает порт {port}")
+
         # выполняется один раз при запуске
         init_db()
         query("UPDATE clos SET balanced = 0, locked = 0, teams_radiant = '{}', teams_dire = '{}' "
