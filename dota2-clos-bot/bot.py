@@ -2,7 +2,7 @@ import discord
 from discord.ext import commands
 from discord.ui import View, Button, Select
 from discord import app_commands
-import sqlite3
+import psycopg
 import json
 import os
 import random
@@ -12,10 +12,10 @@ intents = discord.Intents.default()
 intents.members = True
 intents.voice_states = True
 
-# База и токен лежат рядом с этим файлом, в какой бы папке он ни был
+# Настройки берутся из переменных окружения (Render: Environment).
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_FILE = os.path.join(BASE_DIR, 'data.db')
 TOKEN_FILE = os.path.join(BASE_DIR, 'token.txt')
+DATABASE_URL = os.getenv('DATABASE_URL', '').strip()
 
 ROLE_ID = 1537150534580965491
 CLOSEBAN_ROLE_ID = 1537150534580965492
@@ -68,32 +68,36 @@ def empty_players():
     return {pos: [] for pos in POSITIONS}
 
 
-# ---------------- База данных ----------------
+# ---------------- База данных: PostgreSQL / Supabase ----------------
+
 
 def get_db():
-    return sqlite3.connect(DB_FILE)
+    'Открывает соединение с PostgreSQL. Пароль хранится только в DATABASE_URL.'
+    if not DATABASE_URL:
+        raise RuntimeError("Не задана переменная окружения DATABASE_URL")
+    if "[YOUR-DATABASE-PASSWORD]" in DATABASE_URL:
+        raise RuntimeError("В DATABASE_URL не заменён placeholder [YOUR-DATABASE-PASSWORD]")
+    # Supabase pooler (порт 6543) работает в transaction mode.
+    # Отключаем server-side prepared statements для совместимости с pooler.
+    return psycopg.connect(DATABASE_URL, sslmode="require", prepare_threshold=None)
 
 
 def query(sql, params=()):
+    'Выполняет запрос и возвращает строки в прежнем tuple-формате.'
     conn = get_db()
     try:
         with conn:
-            return conn.execute(sql, params).fetchall()
+            with conn.cursor() as cur:
+                cur.execute(sql.replace("?", "%s"), params)
+                if cur.description is None:
+                    return []
+                return cur.fetchall()
     finally:
         conn.close()
 
 
-def _ensure_column(table, column, col_type, default=None):
-    columns = [row[1] for row in query(f"PRAGMA table_info({table})")]
-    if column not in columns:
-        sql = f"ALTER TABLE {table} ADD COLUMN {column} {col_type}"
-        if default is not None:
-            sql += f" DEFAULT {default}"
-        query(sql)
-
-
 def init_db():
-    """Создаёт файл базы и все таблицы, если их ещё нет."""
+    'Создаёт таблицы и добавляет недостающие поля в существующей базе.'
     query('''CREATE TABLE IF NOT EXISTS clos (
         clos_id TEXT PRIMARY KEY, number INTEGER, time TEXT, creator TEXT,
         creator_id TEXT, locked INTEGER DEFAULT 0, balanced INTEGER DEFAULT 0,
@@ -105,17 +109,20 @@ def init_db():
     query('''CREATE TABLE IF NOT EXISTS mmr_dota (
         user_id TEXT PRIMARY KEY, mmr INTEGER)''')
     query('''CREATE TABLE IF NOT EXISTS closeban (
-        user_id TEXT PRIMARY KEY, until REAL, reason TEXT,
-        banned_by TEXT, banned_by_name TEXT, banned_at REAL)''')
+        user_id TEXT PRIMARY KEY, until DOUBLE PRECISION, reason TEXT,
+        banned_by TEXT, banned_by_name TEXT, banned_at DOUBLE PRECISION)''')
 
-    # Миграции для старой базы
-    _ensure_column('clos', 'balanced', 'INTEGER', 0)
-    _ensure_column('clos', 'balance_message_id', 'TEXT')
-    _ensure_column('clos', 'teams_radiant', 'TEXT')
-    _ensure_column('clos', 'teams_dire', 'TEXT')
-    _ensure_column('closeban', 'banned_by', 'TEXT')
-    _ensure_column('closeban', 'banned_by_name', 'TEXT')
-    _ensure_column('closeban', 'banned_at', 'REAL')
+    # Безопасные миграции: PostgreSQL поддерживает IF NOT EXISTS.
+    for statement in (
+        "ALTER TABLE clos ADD COLUMN IF NOT EXISTS balanced INTEGER DEFAULT 0",
+        "ALTER TABLE clos ADD COLUMN IF NOT EXISTS balance_message_id TEXT",
+        "ALTER TABLE clos ADD COLUMN IF NOT EXISTS teams_radiant TEXT",
+        "ALTER TABLE clos ADD COLUMN IF NOT EXISTS teams_dire TEXT",
+        "ALTER TABLE closeban ADD COLUMN IF NOT EXISTS banned_by TEXT",
+        "ALTER TABLE closeban ADD COLUMN IF NOT EXISTS banned_by_name TEXT",
+        "ALTER TABLE closeban ADD COLUMN IF NOT EXISTS banned_at DOUBLE PRECISION",
+    ):
+        query(statement)
 
 
 def load_clos_data():
@@ -134,31 +141,42 @@ def load_clos_data():
             'players': empty_players()
         }
     for clos_id, pos_key, user_id in query("SELECT clos_id, pos_key, user_id FROM clos_players"):
-        if clos_id in data:
+        if clos_id in data and pos_key in data[clos_id]['players']:
             data[clos_id]['players'][pos_key].append(user_id)
     return data
 
 
 def save_clos(clos_id, clos):
     conn = get_db()
-    with conn:
-        conn.execute('''INSERT OR REPLACE INTO clos
-            (clos_id, number, time, creator, creator_id, locked, balanced,
-             channel_id, message_id, balance_message_id, teams_radiant, teams_dire)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-            (clos_id, clos['number'], clos['time'], clos['creator'], clos['creator_id'],
-             int(clos['locked']), int(clos['balanced']), clos['channel_id'],
-             clos.get('message_id'), clos.get('balance_message_id'),
-             json.dumps(clos['teams']['radiant']), json.dumps(clos['teams']['dire'])))
-        conn.execute("DELETE FROM clos_players WHERE clos_id = ?", (clos_id,))
-        for pos_key, players in clos['players'].items():
-            for user_id in players:
-                conn.execute("INSERT INTO clos_players VALUES (?, ?, ?)", (clos_id, pos_key, user_id))
-    conn.close()
+    try:
+        with conn:
+            conn.execute('''INSERT INTO clos
+                (clos_id, number, time, creator, creator_id, locked, balanced,
+                 channel_id, message_id, balance_message_id, teams_radiant, teams_dire)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (clos_id) DO UPDATE SET
+                    number = EXCLUDED.number, time = EXCLUDED.time,
+                    creator = EXCLUDED.creator, creator_id = EXCLUDED.creator_id,
+                    locked = EXCLUDED.locked, balanced = EXCLUDED.balanced,
+                    channel_id = EXCLUDED.channel_id, message_id = EXCLUDED.message_id,
+                    balance_message_id = EXCLUDED.balance_message_id,
+                    teams_radiant = EXCLUDED.teams_radiant, teams_dire = EXCLUDED.teams_dire''',
+                (clos_id, clos['number'], clos['time'], clos['creator'], clos['creator_id'],
+                 int(clos['locked']), int(clos['balanced']), clos['channel_id'],
+                 clos.get('message_id'), clos.get('balance_message_id'),
+                 json.dumps(clos['teams']['radiant']), json.dumps(clos['teams']['dire'])))
+            conn.execute("DELETE FROM clos_players WHERE clos_id = %s", (clos_id,))
+            for pos_key, players in clos['players'].items():
+                for user_id in players:
+                    conn.execute("INSERT INTO clos_players (clos_id, pos_key, user_id) VALUES (%s, %s, %s)",
+                                 (clos_id, pos_key, user_id))
+    finally:
+        conn.close()
 
 
 def save_mmr_dota(user_id, mmr):
-    query("INSERT OR REPLACE INTO mmr_dota (user_id, mmr) VALUES (?, ?)", (str(user_id), mmr))
+    query("INSERT INTO mmr_dota (user_id, mmr) VALUES (?, ?) "
+          "ON CONFLICT (user_id) DO UPDATE SET mmr = EXCLUDED.mmr", (str(user_id), mmr))
 
 
 def get_user_mmr_dota(user_id):
@@ -752,8 +770,10 @@ async def closeban(interaction: discord.Interaction, игрок: discord.Member,
         return
 
     until = time.time() + int(time_str[:-1]) * multipliers[time_str[-1]]
-    query('''INSERT OR REPLACE INTO closeban
-        (user_id, until, reason, banned_by, banned_by_name, banned_at) VALUES (?, ?, ?, ?, ?, ?)''',
+    query('''INSERT INTO closeban
+        (user_id, until, reason, banned_by, banned_by_name, banned_at) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (user_id) DO UPDATE SET until = EXCLUDED.until, reason = EXCLUDED.reason,
+        banned_by = EXCLUDED.banned_by, banned_by_name = EXCLUDED.banned_by_name, banned_at = EXCLUDED.banned_at''',
         (str(игрок.id), until, причина, str(interaction.user.id), interaction.user.display_name, time.time()))
 
     role = interaction.guild.get_role(CLOSEBAN_ROLE_ID)
@@ -883,7 +903,7 @@ async def все_ммр(interaction: discord.Interaction):
 
 @bot.event
 async def on_ready():
-    print(f'✅ Бот {bot.user} запущен! База: {DB_FILE}')
+    print(f'✅ Бот {bot.user} запущен! PostgreSQL: подключение активно')
 
 
 @bot.event
